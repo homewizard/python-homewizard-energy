@@ -1142,6 +1142,19 @@ async def test_request_handles_clienterror():
         assert api._session.request.call_count == 3
 
 
+# pylint: disable=protected-access
+async def test_request_uses_brackets_for_ipv6_host():
+    """Test request wraps an IPv6 host in brackets in the URL."""
+    async with HomeWizardEnergyV2("2001:db8::1", token="token") as api:
+        api._session = AsyncMock()
+        api._session.request = AsyncMock(side_effect=aiohttp.ClientError)
+
+        with pytest.raises(RequestError):
+            await api.device()
+
+        assert api._session.request.call_args.args[1] == "https://[2001:db8::1]/api"
+
+
 async def test_request_with_identifier_sets_common_name(aresponses):
     """Test request with identifier sets common name."""
 

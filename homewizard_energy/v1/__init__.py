@@ -181,7 +181,7 @@ class HomeWizardEnergyV1(HomeWizardEnergy):
             await self._create_clientsession()
 
         # Construct request
-        url = f"http://{self.host}/{path}"
+        url = f"http://{self._url_host}/{path}"
         headers = {"Content-Type": "application/json"}
 
         LOGGER.debug("%s, %s, %s", method, url, data)
