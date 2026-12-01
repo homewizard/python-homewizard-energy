@@ -895,6 +895,20 @@ async def test_request_handles_timeout():
     assert api._session.request.call_count == 3
 
 
+async def test_request_uses_brackets_for_ipv6_host():
+    """Test request wraps an IPv6 host in brackets in the URL."""
+
+    api = HomeWizardEnergyV1("2001:db8::1")
+    api._session = AsyncMock()
+    api._session.request = AsyncMock(side_effect=aiohttp.ClientError())
+
+    with pytest.raises(RequestError):
+        # pylint: disable=protected-access
+        await api._request("api/v1/data")
+
+    assert api._session.request.call_args.args[1] == "http://[2001:db8::1]/api/v1/data"
+
+
 async def test_close_when_out_of_scope():
     """Test close called when object goes out of scope."""
     api = HomeWizardEnergyV1("example.com")
