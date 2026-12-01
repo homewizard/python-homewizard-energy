@@ -14,9 +14,14 @@ Instantiate the HomeWizard class and access the API.
 For more details on the API see the API documentation for HomeWizard Energy on https://api-documentation.homewizard.com
 
 ## Installation
+Requires Python 3.12 or higher.
+
 ```bash
 python3 -m pip install python-homewizard-energy
 ```
+
+> [!NOTE]
+> On older Python versions, pip silently installs an outdated release (6.3.0 for Python 3.9) that does not match the examples below. Check your version with `python3 --version`.
 
 ## Example
 
@@ -33,21 +38,26 @@ async def main():
     async with HomeWizardEnergyV1(host=IP_ADDRESS) as api:
 
         # Get device information, like firmware version
-        print(await api.device())
+        device = await api.device()
+        print(device)
 
         # Get measurements, like energy or water usage
         measurement = await api.measurement()
         print(measurement.energy_import_kwh)
 
-        # Example of getting raw telegram data
-        telegram = await api.telegram()
-        print(telegram)  # Raw P1 meter data
-
         # Get all data and remap v1 data to new v2 structure
         print(await api.combined())
 
-        # Turn on the Energy Socket outlet (works with both v1 and v2 API)
-        await api.system(power_on=True)
+        # Some features are only available on specific devices.
+        # Calling them on other devices raises UnsupportedError.
+
+        # Get raw telegram data (P1 Meter only)
+        if device.supports_telegram():
+            print(await api.telegram())
+
+        # Turn on the outlet (Energy Socket only, works with both v1 and v2 API)
+        if device.supports_state():
+            await api.system(power_on=True)
 
 
 asyncio.run(main())
