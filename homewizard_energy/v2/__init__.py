@@ -316,7 +316,7 @@ class HomeWizardEnergyV2(HomeWizardEnergy):
         ssl_context = await self._get_ssl()
 
         # Construct request
-        url = f"https://{self.host}{path}"
+        url = f"https://{self._url_host}{path}"
         headers = {
             "Content-Type": "application/json",
         }

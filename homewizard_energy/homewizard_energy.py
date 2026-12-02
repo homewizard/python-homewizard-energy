@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from ipaddress import IPv6Address, ip_address
 from typing import Any
 
 from aiohttp.client import ClientSession, ClientTimeout, TCPConnector
@@ -52,6 +53,21 @@ class HomeWizardEnergy:
             host: The used host
 
         """
+        return self._host
+
+    @property
+    def _url_host(self) -> str:
+        """Return the host formatted for use in a URL.
+
+        IPv6 addresses must be wrapped in brackets in a URL (RFC 3986),
+        otherwise the address is parsed as a host and port.
+        """
+        try:
+            address = ip_address(self._host)
+        except ValueError:
+            return self._host
+        if isinstance(address, IPv6Address):
+            return f"[{self._host}]"
         return self._host
 
     async def combined(self) -> CombinedModels:
