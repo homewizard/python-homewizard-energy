@@ -45,6 +45,9 @@ HEARTBEAT_INTERVAL = 20
 # Longest time in seconds to wait between two attempts to reconnect
 MAX_RECONNECT_BACKOFF = 30
 
+# Errors that do not go away by connecting again
+PERMANENT_ERRORS = (UnauthorizedError, UnsupportedError)
+
 ERROR_UNAUTHORIZED = "user:unauthorized"
 
 
@@ -261,18 +264,28 @@ class HomeWizardEnergyWebSocket:
         """Close the WebSocket.
 
         This also ends `events()` and `events_typed()`, and no callbacks are
-        called anymore. Subscriptions and callbacks are kept, and are used again
-        after `connect()`.
+        called anymore. A callback that is still running is cancelled.
+        Subscriptions and callbacks are kept, and are used again after
+        `connect()`.
         """
+        # Ends waiting for a reconnect right away
         self._closed.set()
         async with self._lock:
+            # Again, as `connect()` may have run while waiting for the lock
+            self._closed.set()
             await self._disconnect(self._ws)
             await self._close_session()
 
-        listener, self._listener = self._listener, None
-        # A callback may close the WebSocket, and can't wait for itself
-        if listener is not None and listener is not asyncio.current_task():
-            await listener
+            # A callback may close the WebSocket, and can't wait for itself.
+            # It ends by itself, as nothing is received anymore.
+            listener = self._listener
+            if listener is not None and listener is not asyncio.current_task():
+                # Cancel, so that this can't wait forever. This is done while
+                # holding the lock, so that `connect()` can't start receiving
+                # again before the previous task is gone.
+                self._listener = None
+                listener.cancel()
+                await asyncio.wait([listener])
 
     async def send(self, message_type: str, data: Any = None) -> None:
         """Send a message to the device. Connects first when needed."""
@@ -318,14 +331,21 @@ class HomeWizardEnergyWebSocket:
 
         try:
             self._subscriptions.add(topic)
-            if self.connected:
-                await self._send(self._ws, "subscribe", topic)
-            # Connecting subscribes to all topics
-            await self.connect()
+            # While holding the lock, so that a connection that is being made
+            # in the background is not missed. That connection may not know
+            # this topic yet.
+            async with self._lock:
+                self._closed.clear()
+                if self.connected:
+                    await self._send(self._ws, "subscribe", topic)
+                else:
+                    # Connecting subscribes to all topics
+                    await self._connect()
         except BaseException:
             remove()
             raise
 
+        self._start_listener()
         return remove
 
     async def unsubscribe(self, topic: str | WebSocketTopic) -> None:
@@ -333,8 +353,10 @@ class HomeWizardEnergyWebSocket:
         topic = str(topic)
         self._subscriptions.discard(topic)
         self._callbacks = [entry for entry in self._callbacks if entry[0] != topic]
-        if self.connected:
-            await self._send(self._ws, "unsubscribe", topic)
+        # While holding the lock, see `subscribe()`
+        async with self._lock:
+            if self.connected:
+                await self._send(self._ws, "unsubscribe", topic)
 
     async def request(self, topic: str | WebSocketTopic) -> None:
         """Ask the device to send the latest data of a topic once."""
@@ -370,9 +392,10 @@ class HomeWizardEnergyWebSocket:
 
         Args:
             reconnect: Connect and subscribe again when the connection is lost
-                or the device can't be reached, instead of raising
-                `WebSocketDisconnectedError`. Other errors, such as a rejected
-                token, are always raised.
+                or connecting fails, instead of raising the error. Errors that
+                do not go away by trying again are always raised:
+                `UnauthorizedError` for a rejected token, and
+                `UnsupportedError` for a device without WebSocket.
         """
         retry = 0
         while not self._closed.is_set():
@@ -387,11 +410,11 @@ class HomeWizardEnergyWebSocket:
                 except ResponseError as ex:
                     LOGGER.warning("Ignoring WebSocket message: %s", ex)
                     continue
-            except WebSocketDisconnectedError as ex:
+            except HomeWizardEnergyException as ex:
                 await self._disconnect(ws)
                 if self._closed.is_set():
                     return
-                if not reconnect:
+                if not reconnect or isinstance(ex, PERMANENT_ERRORS):
                     raise
 
                 retry += 1
@@ -522,7 +545,7 @@ class HomeWizardEnergyWebSocket:
 
         session = self._get_session()
         ssl_context = await api._get_ssl()
-        url = f"wss://{api.host}/api/ws"
+        url = f"wss://{api._url_host}/api/ws"
         LOGGER.debug("Connecting to WebSocket: %s", url)
 
         try:
@@ -536,7 +559,7 @@ class HomeWizardEnergyWebSocket:
         except WSServerHandshakeError as ex:
             if ex.status == HTTPStatus.UNAUTHORIZED:
                 raise UnauthorizedError("Token rejected") from ex
-            if HTTPStatus(ex.status).is_client_error:
+            if 400 <= ex.status < 500:
                 # Firmware without WebSocket answers with 400 or 404
                 raise UnsupportedError("Device has no WebSocket") from ex
             raise WebSocketDisconnectedError(

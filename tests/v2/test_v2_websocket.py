@@ -418,7 +418,6 @@ async def test_connect_unexpected_flow(
     with pytest.raises(RequestError, match=error) as ex:
         await ws.connect()
 
-    # This will not go away by connecting again
     assert not isinstance(ex.value, WebSocketDisconnectedError)
     assert not ws.connected
     await ws.close()
@@ -447,6 +446,9 @@ async def test_connect_no_authorization_request(
         (404, UnsupportedError),
         (401, UnauthorizedError),
         (500, WebSocketDisconnectedError),
+        # Not known as a HTTP status
+        (499, UnsupportedError),
+        (520, WebSocketDisconnectedError),
     ],
 )
 async def test_connect_refused(
@@ -1288,5 +1290,217 @@ async def test_callback_while_iterating(device: FakeDevice, api: HomeWizardEnerg
     assert (await waiting)["type"] == "measurement"
     assert not events
     assert device.attempts == 1
+
+    await ws.close()
+
+
+async def test_connect_ipv6_host(monkeypatch: pytest.MonkeyPatch):
+    """Test that an IPv6 address is wrapped in brackets in the URL."""
+    urls: list[str] = []
+
+    async def ws_connect(_self, url, **_kwargs):
+        urls.append(url)
+        raise ClientConnectionError
+
+    monkeypatch.setattr(ClientSession, "ws_connect", ws_connect)
+
+    async with HomeWizardEnergyV2("2001:db8::1", token=TOKEN) as api:
+        api._device = Device.from_dict(TOPICS["device"])  # pylint: disable=protected-access
+        with pytest.raises(WebSocketDisconnectedError):
+            await api.websocket.connect()
+
+    assert urls == ["wss://[2001:db8::1]/api/ws"]
+
+
+async def test_subscribe_while_reconnecting(
+    device: FakeDevice, api: HomeWizardEnergyV2, monkeypatch: pytest.MonkeyPatch
+):
+    """Test that a topic is not missed when it is added during a reconnect."""
+    measurements: list[HomeWizardEnergyWebSocketEvent] = []
+    systems: list[HomeWizardEnergyWebSocketEvent] = []
+
+    ws = api.websocket
+    await ws.subscribe(WebSocketTopic.MEASUREMENT, measurements.append)
+    await wait_until(lambda: len(measurements) == 1)
+
+    # Hold the reconnect at the moment it subscribes to the known topics
+    subscribing = asyncio.Event()
+    proceed = asyncio.Event()
+    send = HomeWizardEnergyWebSocket._send  # pylint: disable=protected-access
+
+    async def held_send(connection, message_type, data=None):
+        if message_type == "subscribe" and not proceed.is_set():
+            subscribing.set()
+            await proceed.wait()
+        await send(connection, message_type, data)
+
+    monkeypatch.setattr(HomeWizardEnergyWebSocket, "_send", staticmethod(held_send))
+
+    await device.connection.close()
+    async with asyncio.timeout(5):
+        await subscribing.wait()
+
+    subscribe = asyncio.create_task(ws.subscribe(WebSocketTopic.SYSTEM, systems.append))
+    await asyncio.sleep(0.05)
+    assert not subscribe.done()
+
+    proceed.set()
+    await subscribe
+    await wait_until(lambda: len(systems) == 1)
+
+    assert device.received[1][1:] == [
+        {"type": "subscribe", "data": "measurement"},
+        {"type": "subscribe", "data": "system"},
+    ]
+
+    await ws.close()
+
+
+async def test_unsubscribe_while_reconnecting(
+    device: FakeDevice, api: HomeWizardEnergyV2
+):
+    """Test that unsubscribing waits for a reconnect that is in progress."""
+    events: list[HomeWizardEnergyWebSocketEvent] = []
+
+    ws = api.websocket
+    await ws.subscribe(WebSocketTopic.MEASUREMENT, events.append)
+    await ws.subscribe(WebSocketTopic.SYSTEM, events.append)
+    await wait_until(lambda: len(events) == 2)
+
+    # Device does not answer, so that the reconnect takes a while
+    device.greeting = None
+    await device.connection.close()
+    await device.wait_for(2)
+
+    await ws.unsubscribe(WebSocketTopic.SYSTEM)
+    device.greeting = AUTHORIZATION_REQUESTED
+    await wait_until(lambda: ws.connected)
+
+    assert device.received[-1][1:] == [{"type": "subscribe", "data": "measurement"}]
+
+    await ws.close()
+
+
+async def test_close_while_connecting_again(
+    device: FakeDevice, api: HomeWizardEnergyV2
+):
+    """Test that closing ends, also when connecting is asked at the same time."""
+    events: list[HomeWizardEnergyWebSocketEvent] = []
+
+    async def slow(event: HomeWizardEnergyWebSocketEvent) -> None:
+        events.append(event)
+        await asyncio.sleep(0.05)
+
+    errors: list[Exception] = []
+    ws = api.websocket
+    ws.on_error(errors.append)
+    await ws.subscribe(WebSocketTopic.MEASUREMENT, slow)
+    await wait_until(lambda: len(events) == 1)
+
+    # Closed first, and connected after that, while the callback is running
+    async with asyncio.timeout(5):
+        await asyncio.gather(ws.close(), ws.connect())
+
+    assert ws.connected
+    await wait_until(lambda: len(events) == 2)
+    assert device.attempts == 2
+
+    # Connected first, and closed after that
+    await ws.close()
+    async with asyncio.timeout(5):
+        await asyncio.gather(ws.connect(), ws.close())
+
+    assert not ws.connected
+    assert not ws._listening  # pylint: disable=protected-access
+    assert device.attempts == 3
+    assert not errors
+
+    # Nothing is received anymore
+    assert [message async for message in ws.events(reconnect=True)] == []
+
+
+async def test_close_cancels_running_callback(
+    device: FakeDevice, api: HomeWizardEnergyV2
+):
+    """Test that closing does not wait for a callback that does not end."""
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def endless(_event: HomeWizardEnergyWebSocketEvent) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    ws = api.websocket
+    await ws.subscribe(WebSocketTopic.MEASUREMENT, endless)
+    async with asyncio.timeout(5):
+        await started.wait()
+        await ws.close()
+
+    assert cancelled.is_set()
+    assert device.attempts == 1
+
+
+@pytest.mark.parametrize(
+    "greeting",
+    [
+        # RequestError: not the expected flow
+        {"type": "something_else"},
+        # ResponseError: not a JSON object
+        ["authorization_requested"],
+    ],
+)
+async def test_subscribe_callback_survives_unexpected_flow(
+    device: FakeDevice, api: HomeWizardEnergyV2, greeting: Any
+):
+    """Test that connecting is tried again when the device answers unexpectedly."""
+    events: list[HomeWizardEnergyWebSocketEvent] = []
+    errors: list[Exception] = []
+
+    ws = api.websocket
+    ws.on_error(errors.append)
+    await ws.subscribe(WebSocketTopic.MEASUREMENT, events.append)
+    await wait_until(lambda: len(events) == 1)
+
+    device.greeting = greeting
+    await device.connection.close()
+    await device.wait_for(3)
+
+    device.greeting = AUTHORIZATION_REQUESTED
+    await wait_until(lambda: len(events) == 2)
+    assert not errors
+
+    await ws.close()
+
+
+async def test_subscribe_callback_survives_device_information_error(
+    device: FakeDevice, api: HomeWizardEnergyV2, monkeypatch: pytest.MonkeyPatch
+):
+    """Test that connecting is tried again when the device information fails."""
+    events: list[HomeWizardEnergyWebSocketEvent] = []
+    errors: list[Exception] = []
+    failures = [ResponseError("Oops"), RequestError("Oops")]
+    get_device = api.device
+
+    async def device_information() -> Device:
+        if failures:
+            raise failures.pop()
+        return await get_device()
+
+    ws = api.websocket
+    ws.on_error(errors.append)
+    await ws.subscribe(WebSocketTopic.MEASUREMENT, events.append)
+    await wait_until(lambda: len(events) == 1)
+
+    monkeypatch.setattr(api, "device", device_information)
+    await device.connection.close()
+    await wait_until(lambda: len(events) == 2)
+
+    assert not failures
+    assert not errors
+    assert device.attempts == 2
 
     await ws.close()
